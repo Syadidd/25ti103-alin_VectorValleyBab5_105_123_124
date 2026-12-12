@@ -458,3 +458,339 @@ async fn battle_logs(
     .map_err(internal_error)??;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(logs)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ---------- helper ----------
+
+    /// DB in-memory dengan migrasi asli + satu pemain (id 1) yang sudah punya baris player_saves.
+    fn test_db() -> Mutex<Connection> {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate_schema(&mut conn).unwrap();
+        add_player(&conn, 1, "uji-satu");
+        Mutex::new(conn)
+    }
+
+    fn add_player(conn: &Connection, id: i64, name: &str) {
+        conn.execute(
+            "INSERT INTO users (id, username, password_hash) VALUES (?1, ?2, 'hash-uji')",
+            params![id, name],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO player_saves (user_id) VALUES (?1)", [id])
+            .unwrap();
+    }
+
+    fn turn(battle_id: &str, turn_no: i64) -> Turn {
+        Turn {
+            battle_id: battle_id.to_string(),
+            turn_no,
+            encounter: 1,
+            action: "Serang".to_string(),
+            enemy_action: "Bertahan".to_string(),
+            player_hp: 18,
+            enemy_hp: 12,
+            outcome: "lanjut".to_string(),
+        }
+    }
+
+    fn request(weather: i64, catches: &[i64], turn: Option<Turn>) -> ProgressRequest {
+        ProgressRequest {
+            weather,
+            catches: catches.to_vec(),
+            turn,
+        }
+    }
+
+    /// ApiError tidak punya Debug, jadi unwrap() tidak bisa dipakai langsung.
+    fn saved(result: Result<StateResponse, ApiError>) -> StateResponse {
+        match result {
+            Ok(response) => response,
+            Err((status, _)) => panic!("persist_progress gagal dengan status {status}"),
+        }
+    }
+
+    fn rejected(result: Result<StateResponse, ApiError>) -> (StatusCode, &'static str) {
+        match result {
+            Ok(_) => panic!("persist_progress seharusnya ditolak"),
+            Err((status, Json(body))) => (status, body.error),
+        }
+    }
+
+    fn count_logs(db: &Mutex<Connection>, user_id: i64) -> i64 {
+        db.lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM battle_logs WHERE user_id = ?1",
+                [user_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn stored_turns(db: &Mutex<Connection>, user_id: i64) -> Vec<Turn> {
+        let conn = db.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT battle_id, turn_no, encounter, action, enemy_action, player_hp, enemy_hp, outcome
+                 FROM battle_logs WHERE user_id = ?1 ORDER BY id",
+            )
+            .unwrap();
+        let rows = stmt.query_map([user_id], read_turn).unwrap();
+        rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    }
+
+    fn progress(db: &Mutex<Connection>, user_id: i64) -> (i64, Vec<i64>) {
+        let state = read_progress(&db.lock().unwrap(), user_id).unwrap().state;
+        (state.weather, state.catches)
+    }
+
+    // ---------- tangkapan slime ----------
+
+    #[test]
+    fn captured_slimes_are_saved() {
+        let db = test_db();
+        let response = saved(persist_progress(&db, 1, request(0, &[1, 3], None)));
+        assert_eq!(response.state.catches, vec![1, 3]);
+        assert_eq!(progress(&db, 1).1, vec![1, 3]);
+    }
+
+    #[test]
+    fn catches_accumulate_and_are_never_duplicated() {
+        let db = test_db();
+        saved(persist_progress(&db, 1, request(0, &[2], None)));
+        // Simpan ulang id yang sama ditambah id baru: hasil terurut, tanpa duplikat.
+        let response = saved(persist_progress(&db, 1, request(0, &[2, 1], None)));
+        assert_eq!(response.state.catches, vec![1, 2]);
+        let again = saved(persist_progress(&db, 1, request(0, &[1, 2], None)));
+        assert_eq!(again.state.catches, vec![1, 2]);
+    }
+
+    #[test]
+    fn catches_belong_to_their_own_account() {
+        let db = test_db();
+        add_player(&db.lock().unwrap(), 2, "uji-dua");
+        saved(persist_progress(&db, 1, request(0, &[1], None)));
+        assert_eq!(progress(&db, 1).1, vec![1]);
+        assert!(progress(&db, 2).1.is_empty());
+    }
+
+    // ---------- cuaca ----------
+
+    #[test]
+    fn weather_is_saved_and_returned() {
+        let db = test_db();
+        assert_eq!(progress(&db, 1).0, 0, "cuaca awal harus 0");
+        let response = saved(persist_progress(&db, 1, request(2, &[], None)));
+        assert_eq!(response.state.weather, 2);
+        assert_eq!(progress(&db, 1).0, 2);
+    }
+
+    #[test]
+    fn weather_catches_and_turns_are_restored_after_restart() {
+        // File sementara, bukan in-memory, supaya "restart server" benar-benar menutup dan membuka ulang DB.
+        let path = std::env::temp_dir().join(format!(
+            "vector_valley_restart_test_{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            migrate_schema(&mut conn).unwrap();
+            add_player(&conn, 1, "uji-restart");
+            let db = Mutex::new(conn);
+            saved(persist_progress(
+                &db,
+                1,
+                request(1, &[3], Some(turn("duel-restart", 1))),
+            ));
+        } // koneksi ditutup = server berhenti
+
+        let mut conn = Connection::open(&path).unwrap();
+        migrate_schema(&mut conn).unwrap(); // server dijalankan lagi
+        let db = Mutex::new(conn);
+        assert_eq!(progress(&db, 1), (1, vec![3]));
+        assert!(
+            stored_turns(&db, 1) == vec![turn("duel-restart", 1)],
+            "riwayat giliran harus sama setelah restart"
+        );
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // ---------- riwayat giliran ----------
+
+    #[test]
+    fn battle_turn_history_is_saved_in_order() {
+        let db = test_db();
+        saved(persist_progress(&db, 1, request(0, &[], Some(turn("duel-a", 1)))));
+        let mut second = turn("duel-a", 2);
+        second.action = "Bertahan".to_string();
+        second.enemy_action = "Serang".to_string();
+        second.player_hp = 15;
+        second.enemy_hp = 12;
+        saved(persist_progress(&db, 1, request(0, &[], Some(second))));
+
+        let logs = stored_turns(&db, 1);
+        assert_eq!(logs.len(), 2);
+        assert!(logs[0] == turn("duel-a", 1), "giliran 1 harus tersimpan utuh");
+        assert_eq!(logs[1].turn_no, 2);
+        assert_eq!(logs[1].action, "Bertahan");
+        assert_eq!(logs[1].enemy_action, "Serang");
+        assert_eq!(logs[1].player_hp, 15);
+        assert_eq!(logs[1].enemy_hp, 12);
+    }
+
+    #[test]
+    fn a_new_turn_also_updates_weather_and_catches() {
+        let db = test_db();
+        let response = saved(persist_progress(
+            &db,
+            1,
+            request(2, &[1], Some(turn("duel-b", 1))),
+        ));
+        assert_eq!(response.state.weather, 2);
+        assert_eq!(response.state.catches, vec![1]);
+        assert_eq!(count_logs(&db, 1), 1);
+    }
+
+    // ---------- kunci unik (battle_id, turn_no) ----------
+
+    #[test]
+    fn retrying_an_identical_turn_does_not_create_a_duplicate() {
+        let db = test_db();
+        saved(persist_progress(&db, 1, request(1, &[], Some(turn("duel-c", 1)))));
+        for _ in 0..3 {
+            let response = saved(persist_progress(
+                &db,
+                1,
+                request(1, &[], Some(turn("duel-c", 1))),
+            ));
+            assert_eq!(response.state.weather, 1);
+        }
+        assert_eq!(count_logs(&db, 1), 1);
+    }
+
+    #[test]
+    fn retried_turn_does_not_overwrite_newer_weather_with_an_older_value() {
+        let db = test_db();
+        saved(persist_progress(&db, 1, request(2, &[], Some(turn("duel-d", 1)))));
+        // Retry membawa cuaca lama (0). Cuaca tersimpan harus tetap 2.
+        let response = saved(persist_progress(
+            &db,
+            1,
+            request(0, &[], Some(turn("duel-d", 1))),
+        ));
+        assert_eq!(response.state.weather, 2);
+        assert_eq!(progress(&db, 1).0, 2);
+    }
+
+    #[test]
+    fn conflicting_data_for_an_existing_turn_is_rejected() {
+        let db = test_db();
+        saved(persist_progress(&db, 1, request(0, &[], Some(turn("duel-e", 1)))));
+
+        let mut tampered = turn("duel-e", 1);
+        tampered.enemy_hp = 0;
+        tampered.outcome = "menang".to_string();
+        let (status, message) = rejected(persist_progress(
+            &db,
+            1,
+            request(0, &[], Some(tampered)),
+        ));
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(message, "Log untuk giliran ini sudah tersimpan.");
+
+        // Catatan asli tidak berubah dan tidak ada baris tambahan.
+        assert!(
+            stored_turns(&db, 1) == vec![turn("duel-e", 1)],
+            "catatan asli tidak boleh berubah"
+        );
+    }
+
+    #[test]
+    fn a_rejected_conflict_does_not_change_weather_or_catches() {
+        let db = test_db();
+        saved(persist_progress(&db, 1, request(1, &[1], Some(turn("duel-f", 1)))));
+
+        let mut tampered = turn("duel-f", 1);
+        tampered.player_hp = 99;
+        let (status, _) = rejected(persist_progress(
+            &db,
+            1,
+            request(2, &[1, 2, 3], Some(tampered)),
+        ));
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(progress(&db, 1), (1, vec![1]));
+    }
+
+    #[test]
+    fn every_field_of_a_turn_is_compared_for_conflicts() {
+        let db = test_db();
+        saved(persist_progress(&db, 1, request(0, &[], Some(turn("duel-g", 1)))));
+        let variants: Vec<Box<dyn Fn(&mut Turn)>> = vec![
+            Box::new(|t| t.encounter = 2),
+            Box::new(|t| t.action = "Bertahan".to_string()),
+            Box::new(|t| t.enemy_action = "Serang".to_string()),
+            Box::new(|t| t.player_hp += 1),
+            Box::new(|t| t.enemy_hp += 1),
+            Box::new(|t| t.outcome = "kalah".to_string()),
+        ];
+        for change in variants {
+            let mut other = turn("duel-g", 1);
+            change(&mut other);
+            let (status, _) = rejected(persist_progress(&db, 1, request(0, &[], Some(other))));
+            assert_eq!(status, StatusCode::CONFLICT);
+        }
+        assert_eq!(count_logs(&db, 1), 1);
+    }
+
+    #[test]
+    fn the_unique_key_is_per_user_battle_and_turn() {
+        let db = test_db();
+        add_player(&db.lock().unwrap(), 2, "uji-dua");
+        saved(persist_progress(&db, 1, request(0, &[], Some(turn("duel-h", 1)))));
+        // battle_id yang sama + turn_no yang sama, tetapi pemain lain: boleh.
+        saved(persist_progress(&db, 2, request(0, &[], Some(turn("duel-h", 1)))));
+        // pemain sama, turn_no berbeda: boleh.
+        saved(persist_progress(&db, 1, request(0, &[], Some(turn("duel-h", 2)))));
+        // pemain sama, turn_no sama, battle_id berbeda: boleh.
+        saved(persist_progress(&db, 1, request(0, &[], Some(turn("duel-i", 1)))));
+        assert_eq!(count_logs(&db, 1), 3);
+        assert_eq!(count_logs(&db, 2), 1);
+    }
+
+    #[test]
+    fn database_itself_blocks_a_duplicate_turn_key() {
+        // Lapisan terakhir: UNIQUE di migrasi menolak INSERT langsung tanpa ON CONFLICT.
+        let db = test_db();
+        saved(persist_progress(&db, 1, request(0, &[], Some(turn("duel-j", 1)))));
+        let result = db.lock().unwrap().execute(
+            "INSERT INTO battle_logs
+                (user_id, battle_id, turn_no, encounter, action, enemy_action, player_hp, enemy_hp, outcome)
+             VALUES (1, 'duel-j', 1, 1, 'Serang', 'Serang', 1, 1, 'lanjut')",
+            [],
+        );
+        assert!(result.is_err());
+        assert_eq!(count_logs(&db, 1), 1);
+    }
+
+    // ---------- migrasi ----------
+
+    #[test]
+    fn migrations_are_recorded_and_not_applied_twice() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate_schema(&mut conn).unwrap();
+        migrate_schema(&mut conn).unwrap(); // "restart": tidak boleh error atau menggandakan
+        let names: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT name FROM schema_migrations ORDER BY name")
+                .unwrap();
+            let rows = stmt.query_map([], |row| row.get(0)).unwrap();
+            rows.collect::<rusqlite::Result<_>>().unwrap()
+        };
+        assert_eq!(names, vec!["01_init.sql", "03_weather_and_battle.sql"]);
+    }
+}

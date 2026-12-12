@@ -13,10 +13,49 @@ pub fn advance<const N: usize>(
 
 /// Find a stationary distribution of a two-state chain by power iteration.
 /// A chain with two absorbing states keeps the uniform starting distribution.
+
 pub fn stationary(transition: Transition) -> Distribution {
-    let _ = transition;
-    todo!("Implement power iteration for the stationary distribution")
+    let mut current: Distribution = [0.5, 0.5];
+   
+    if transition[0][1] == 0.0
+        && transition[1][0] == 0.0
+    {
+        return current;
+    }
+
+    const TOLERANCE: f64 = 1e-12;
+    const MAX_ITERATIONS: usize = 100_000;
+
+    for _ in 0..MAX_ITERATIONS {
+        let next: Distribution = [
+            transition[0][0] * current[0]
+                + transition[0][1] * current[1],
+
+            transition[1][0] * current[0]
+                + transition[1][1] * current[1],
+        ];
+
+        let converged =
+            (next[0] - current[0]).abs() < TOLERANCE
+            && (next[1] - current[1]).abs() < TOLERANCE;
+
+        if converged {
+            return next;
+        }
+
+        current = next;
+    }
+    
+    let to_first = transition[0][1];
+    let to_second = transition[1][0];
+    let total = to_first + to_second;
+
+    [
+        to_first / total,
+        to_second / total,
+    ]
 }
+
 
 /// Sample a state and return the updated RNG seed along with the state index.
 /// The wrapping arithmetic makes the same seed reproducible on native and WASM.

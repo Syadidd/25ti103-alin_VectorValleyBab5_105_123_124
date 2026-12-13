@@ -1,1 +1,4 @@
-target/
+/game_wasm/target/
+/server/target/
+/public/pkg/
+/server/game.db*
